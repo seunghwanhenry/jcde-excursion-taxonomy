@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Step 2 - train-calibrated monitoring instruments, matched-budget design enumeration, separation map.
+"""Step 2 - train-calibrated monitoring instruments, exhaustive design enumeration with the matched-budget
+score channel, separation map, and achievable coverage versus budget.
 
-Reproduces Tables 5-7 (single instruments, separation map, design enumeration) and the data of Figure 6.
-Every rule, threshold and calibration is fixed on the training period; the held-out period is used
-only for evaluation. Requires the outputs of 01_explain_and_cluster.py.
+Tables 5-8 and the data of Figures 5 and 6. Every rule, threshold and calibration is fixed on the training
+period; the held-out period is used only for evaluation. Requires the outputs of step 1.
 """
 import json, itertools, warnings
 import numpy as np, pandas as pd
 warnings.filterwarnings('ignore')
-from sklearn.cluster import KMeans
-from common import out, load, RNG
+from common import (out, load, budget_threshold, cap_threshold, search_rule, apply_rule, N_DRIVERS, ALARM_MAX,
+                    PREC_MULT, MIN_ALARMS, clopper_pearson)
 
 rs = np.random.RandomState(1)
 X, y, yv, feat, n, cut = load()
@@ -18,147 +18,159 @@ Xtr, Xte = X.iloc[:cut], X.iloc[cut:]; ytr, yte = y[:cut], y[cut:]
 SV_tr = np.load(out('SV_tr.npy')); lab_tr = np.load(out('lab_tr.npy')); lab_te = np.load(out('lab_te.npy'))
 pred_tr = np.load(out('pred_tr_oof.npy')); pred_te = np.load(out('pred_te.npy'))
 A_tr = np.where(ytr == 1)[0]; A_te = np.where(yte == 1)[0]
-OUT = {}
+N_tr = ytr == 0; N_te = yte == 0
+OUT = {'n_normal_train': int(N_tr.sum()), 'n_normal_test': int(N_te.sum()), 'base_rate_train': float(ytr.mean())}
 
-# ---------- 0) k = 2 versus k = 3 correspondence (Section 5.1) ----------
-lab2 = KMeans(2, n_init=20, random_state=RNG).fit_predict(SV_tr)
-ct = pd.crosstab(lab2, lab_tr); OUT['k2_vs_k3_crosstab'] = ct.values.tolist(); print('k = 2 versus k = 3:\n', ct)
-
-# ---------- 1) instruments derived on the training period ----------
-N_tr = ytr == 0
-def q_thr(v, q): return float(np.quantile(v[N_tr], q))
-def chart(a, data):                                        # upper-tail chart on PARA28 at training alarm rate a
-    return data['PARA28'].values >= q_thr(Xtr['PARA28'].values, 1 - a)
+# ---------- 1) instruments, all calibrated on training normal production ----------
+v28_tr = Xtr['PARA28'].values[N_tr]; s_tr = pred_tr[N_tr]
+def chart(a, data):                    # upper-tail chart on PARA28, at most floor(a N) training false alarms
+    return data['PARA28'].values > budget_threshold(v28_tr, a)
+def score(a, pred):                    # model-score channel, same calibration
+    return pred > budget_threshold(s_tr, a)
+def score_k(k, pred):                  # score channel allowed at most k training false alarms (matched baseline)
+    return pred > cap_threshold(s_tr, k)
 
 prof = pd.DataFrame(SV_tr, columns=feat).groupby(lab_tr).mean()
-GRID = [0.01, 0.02, 0.03, 0.05, 0.08, 0.10, 0.15, 0.20, 0.30, 0.40, 0.50, 0.60]
-ALARM_MAX, PREC_MIN, MIN_ALARMS = 0.05, 0.0134, 50       # 0.0134 = 2 x training excursion base rate
-
-def search_rule(t, drivers, alarm_max=ALARM_MAX, prec_min=PREC_MIN):
-    """Exhaustive 1-2 variable threshold conjunctions over the type's leading drivers (Section 3.4)."""
-    isT = np.zeros(cut, bool); isT[A_tr[lab_tr == t]] = True; best = None; cand = []
-    for f1 in drivers:
-        sgn1 = 1 if prof.loc[t, f1] > 0 and Xtr[f1].values[isT].mean() > Xtr[f1].values[N_tr].mean() else -1
-        for q1 in GRID:
-            thr1 = q_thr(Xtr[f1].values, 1 - q1) if sgn1 > 0 else q_thr(Xtr[f1].values, q1)
-            m1 = (Xtr[f1].values >= thr1) if sgn1 > 0 else (Xtr[f1].values <= thr1)
-            cand.append(({f1: (sgn1, thr1)}, m1))
-            for f2 in drivers:
-                if f2 <= f1: continue
-                sgn2 = 1 if Xtr[f2].values[isT].mean() > Xtr[f2].values[N_tr].mean() else -1
-                for q2 in GRID:
-                    thr2 = q_thr(Xtr[f2].values, 1 - q2) if sgn2 > 0 else q_thr(Xtr[f2].values, q2)
-                    m2 = (Xtr[f2].values >= thr2) if sgn2 > 0 else (Xtr[f2].values <= thr2)
-                    cand.append(({f1: (sgn1, thr1), f2: (sgn2, thr2)}, m1 & m2))
-    for rule, m in cand:
-        a = m[N_tr].mean(); prec = ytr[m].mean() if m.sum() else 0; rec = m[isT].mean() if isT.sum() else 0
-        if a > alarm_max or prec < prec_min or m.sum() < MIN_ALARMS: continue
-        key = (rec, -m.sum())                              # maximize target-type recall; ties -> fewer alarms
-        if best is None or key > best[0]: best = (key, rule, float(a), float(prec), float(rec))
-    return best
-
-drivers = {t: list(prof.loc[t].abs().sort_values(ascending=False).head(5).index) for t in range(3)}
+drivers = {t: list(prof.loc[t].abs().sort_values(ascending=False).head(N_DRIVERS).index) for t in range(3)}
 OUT['type_drivers_train'] = drivers; print('drivers:', drivers)
 rules = {}
 for t in range(3):
-    b = search_rule(t, drivers[t]); rules[t] = b
-    print(f'rule for Type {t}:', b[1], f'alarm={b[2]:.4f} precision={b[3]:.3f} training recall={b[4]:.3f}')
+    isT = np.zeros(cut, bool); isT[A_tr[lab_tr == t]] = True
+    rules[t] = search_rule(Xtr, ytr, isT, drivers[t])
+    print(f'rule for Type {t}:', rules[t]['rule'], {k: round(v, 4) for k, v in rules[t].items() if k not in ('rule', 'key')})
+OUT['rules'] = {f'T{t}': {'rule': {f: [int(sg), th] for f, (sg, th) in rules[t]['rule'].items()},   # full precision
+                          **{k: v for k, v in rules[t].items() if k not in ('rule', 'key')}} for t in range(3)}
+OUT['rule_search'] = {'alarm_max': ALARM_MAX, 'precision_floor': PREC_MULT * float(ytr.mean()), 'min_alarms': MIN_ALARMS}
 
-def apply_rule(rule, data):
-    m = np.ones(len(data), bool)
-    for f, (sg, thr) in rule.items(): m &= (data[f].values >= thr) if sg > 0 else (data[f].values <= thr)
-    return m
-OUT['rules'] = {f'T{t}': {'rule': {f: [int(s), round(th, 4)] for f, (s, th) in rules[t][1].items()},
-                          'train_alarm_rate': rules[t][2], 'train_precision': rules[t][3], 'train_type_recall': rules[t][4]}
-                for t in range(3)}
-def score(a, pred, _unused=None):                          # score channel calibrated on training normal production
-    return pred >= float(np.quantile(pred_tr[N_tr], 1 - a))
-
-# ---------- 2) instrument library, evaluated on the held-out period (Table 5) ----------
-LIB = {'chart1': lambda D, p: chart(0.01, D), 'rule_T2': lambda D, p: apply_rule(rules[2][1], D),
-       'rule_T1': lambda D, p: apply_rule(rules[1][1], D), 'rule_T0': lambda D, p: apply_rule(rules[0][1], D),
+LIB = {'chart1': lambda D, p: chart(0.01, D), 'rule_T2': lambda D, p: apply_rule(rules[2]['rule'], D),
+       'rule_T1': lambda D, p: apply_rule(rules[1]['rule'], D), 'rule_T0': lambda D, p: apply_rule(rules[0]['rule'], D),
        'score3': lambda D, p: score(0.03, p)}
-def evaluate(mask_te):
-    am = mask_te[A_te]
-    row = {'test_alarm_rate': float(mask_te.mean()), 'precision': float(yte[mask_te].mean()) if mask_te.sum() else 0.0,
-           'recall_all': float(am.mean())}
-    for c in range(3): row[f'T{c}'] = float(am[lab_te == c].mean())
-    row['worst'] = min(row[f'T{c}'] for c in range(3))
-    return row
-def boot_ci(mask_te, B=500):
-    vals = {f'T{c}': [] for c in range(3)}; vals['worst'] = []; vals['all'] = []
-    for _ in range(B):
-        idx = rs.choice(len(A_te), len(A_te)); am = mask_te[A_te[idx]]; l = lab_te[idx]
-        r = [am[l == c].mean() if (l == c).sum() else np.nan for c in range(3)]
-        for c in range(3): vals[f'T{c}'].append(r[c])
-        vals['worst'].append(np.nanmin(r)); vals['all'].append(am.mean())
-    return {k: [float(np.nanpercentile(v, 2.5)), float(np.nanpercentile(v, 97.5))] for k, v in vals.items()}
-masks_te = {k: f(Xte, pred_te) for k, f in LIB.items()}; masks_tr = {k: f(Xtr, pred_tr) for k, f in LIB.items()}
-single = {k: evaluate(m) for k, m in masks_te.items()}; print(pd.DataFrame(single).T.round(3))
-OUT['single_instruments_test'] = single
+masks_tr = {k: f(Xtr, pred_tr) for k, f in LIB.items()}; masks_te = {k: f(Xte, pred_te) for k, f in LIB.items()}
+np.savez(out('instrument_masks.npz'), **{f'tr_{k}': v for k, v in masks_tr.items()}, **{f'te_{k}': v for k, v in masks_te.items()})
 
-# ---------- 3) design enumeration with exact unions and the matched-budget baseline (Table 7) ----------
+def evaluate(m_te, m_tr=None):
+    am = m_te[A_te]
+    row = {'test_fpr': float(m_te[N_te].mean()), 'test_alarm_rate': float(m_te.mean()),
+           'precision': float(yte[m_te].mean()) if m_te.sum() else 0.0, 'recall_all': float(am.mean()),
+           'n_detected': int(am.sum())}
+    for c in range(3):
+        row[f'T{c}'] = float(am[lab_te == c].mean()); row[f'T{c}_x'] = int(am[lab_te == c].sum())
+        row[f'T{c}_cp'] = clopper_pearson(row[f'T{c}_x'], int((lab_te == c).sum()))
+    row['worst'] = min(row[f'T{c}'] for c in range(3))
+    if m_tr is not None:
+        row['train_fpr'] = float(m_tr[N_tr].mean()); row['train_false_alarms'] = int(m_tr[N_tr].sum())
+    return row
+single = {k: evaluate(masks_te[k], masks_tr[k]) for k in LIB}
+OUT['single_instruments'] = single
+print(pd.DataFrame(single).T[['train_fpr', 'test_fpr', 'test_alarm_rate', 'precision', 'recall_all', 'T0', 'T1', 'T2']].round(4))
+
+# ---------- 2) all 31 unions, exact alarm sets, matched-budget score channel (Table 7) ----------
 def union(keys, masks):
     m = np.zeros(len(next(iter(masks.values()))), bool)
     for k in keys: m |= masks[k]
     return m
-designs = []
+def paired(mA, mB, B=1000):
+    """Observed paired difference in held-out worst-type and aggregate recall, with bootstrap 95% intervals
+    over held-out excursions."""
+    def stats(a, b, l):
+        ra = [a[l == c].mean() for c in range(3)]; rb = [b[l == c].mean() for c in range(3)]
+        return min(ra) - min(rb), a.mean() - b.mean()
+    w0, a0 = stats(mA[A_te], mB[A_te], lab_te); dw, da = [], []
+    for _ in range(B):
+        idx = rs.choice(len(A_te), len(A_te)); l = lab_te[idx]
+        if len(np.unique(l)) < 3: continue
+        w, a = stats(mA[A_te[idx]], mB[A_te[idx]], l); dw.append(w); da.append(a)
+    return {'d_worst': [float(w0), float(np.percentile(dw, 2.5)), float(np.percentile(dw, 97.5))],
+            'd_all': [float(a0), float(np.percentile(da, 2.5)), float(np.percentile(da, 97.5))]}
+designs, union_masks = [], {}
 for r in range(1, len(LIB) + 1):
     for keys in itertools.combinations(LIB.keys(), r):
-        mtr = union(keys, masks_tr); mte = union(keys, masks_te)
-        a_tr = float(mtr[N_tr].mean())
-        amtr = mtr[A_tr]; tr_worst = min(amtr[lab_tr == c].mean() for c in range(3)); tr_all = amtr.mean()
-        sm_te = score(a_tr, pred_te)                       # same training alarm rate, spent on the score channel
-        ev = evaluate(mte); evm = evaluate(sm_te)
-        designs.append({'design': '+'.join(keys), 'train_alarm_rate': a_tr, 'train_worst': float(tr_worst), 'train_all': float(tr_all),
-                        **{('test_' + k if not k.startswith('test_') else k): v for k, v in ev.items()},
-                        'matched_score_test_alarm': evm['test_alarm_rate'], 'matched_score_T0': evm['T0'],
-                        'matched_score_worst': evm['worst'], 'matched_score_all': evm['recall_all'],
-                        'delta_worst_vs_matched': ev['worst'] - evm['worst'], 'delta_all_vs_matched': ev['recall_all'] - evm['recall_all']})
-D = pd.DataFrame(designs).sort_values('train_alarm_rate'); D.to_csv(out('design_enum_temporal.csv'), index=False)
-print(D[['design', 'train_alarm_rate', 'train_worst', 'test_alarm_rate', 'test_worst', 'test_recall_all',
-         'matched_score_worst', 'matched_score_all', 'delta_worst_vs_matched']].round(3).to_string(index=False))
-sel = {}
-for B in [0.01, 0.02, 0.03, 0.04, 0.06]:
-    feas = D[D.train_alarm_rate <= B + 1e-9]
-    if len(feas) == 0: continue
-    best = feas.sort_values(['train_worst', 'train_all'], ascending=False).iloc[0]
-    keys = best['design'].split('+'); mte = union(keys, masks_te); ci = boot_ci(mte)
-    sm = score(best['train_alarm_rate'], pred_te); cim = boot_ci(sm)
-    sel[f'B={B}'] = {'selected': best['design'], 'train_alarm': float(best['train_alarm_rate']), 'test': evaluate(mte), 'test_ci': ci,
-                     'matched_score_test': evaluate(sm), 'matched_ci': cim}
-OUT['selection_by_budget'] = sel
-for k, v in sel.items():
-    print(k, v['selected'], '| held-out worst', round(v['test']['worst'], 3), v['test_ci']['worst'],
-          '| matched score worst', round(v['matched_score_test']['worst'], 3), v['matched_ci']['worst'])
+        name = '+'.join(keys); mtr = union(keys, masks_tr); mte = union(keys, masks_te); union_masks[name] = (mtr, mte)
+        k_fa = int(mtr[N_tr].sum()); amtr = mtr[A_tr]
+        tr_rec = [amtr[lab_tr == c].mean() for c in range(3)]
+        sm_tr = score_k(k_fa, pred_tr); sm_te = score_k(k_fa, pred_te)
+        ev = evaluate(mte, mtr); evm = evaluate(sm_te, sm_tr)
+        designs.append({'design': name, 'train_fpr': ev['train_fpr'], 'train_false_alarms': k_fa, 'train_worst': float(min(tr_rec)),
+                        'train_all': float(amtr.mean()), 'test_fpr': ev['test_fpr'], 'test_alarm_rate': ev['test_alarm_rate'],
+                        'test_T0': ev['T0'], 'test_T1': ev['T1'], 'test_T2': ev['T2'], 'test_worst': ev['worst'], 'test_all': ev['recall_all'],
+                        'ms_train_fpr': evm['train_fpr'], 'ms_test_fpr': evm['test_fpr'], 'ms_T0': evm['T0'], 'ms_T1': evm['T1'],
+                        'ms_T2': evm['T2'], 'ms_worst': evm['worst'], 'ms_all': evm['recall_all'],
+                        'd_worst': ev['worst'] - evm['worst'], 'd_all': ev['recall_all'] - evm['recall_all']})
+D = pd.DataFrame(designs).sort_values(['train_fpr', 'design']).reset_index(drop=True)
 
-# ---------- 4) achievable coverage versus budget on the held-out period (Figure 6) ----------
+# post hoc only: score channel given the same number of held-out false alarms as the union (not used for any choice)
+def score_test_k(k):
+    return pred_te > cap_threshold(pred_te[N_te], k)
+D['ph_score_worst'] = [evaluate(score_test_k(int(union_masks[d][1][N_te].sum())))['worst'] for d in D.design]
+D['ph_d_worst'] = D.test_worst - D.ph_score_worst
+D.to_csv(out('design_enum.csv'), index=False)
+print(D[['design', 'train_fpr', 'test_fpr', 'train_worst', 'test_worst', 'test_all', 'ms_test_fpr', 'ms_worst', 'ms_all',
+         'd_worst', 'ph_d_worst']].round(3).to_string(index=False))
+
+# selection on the training period at each budget B: maximise training worst-type recall subject to the exact
+# training false-alarm rate of the union <= B; ties: aggregate training recall, then fewer training false alarms
+sel = []
+for B in [0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.08, 0.10]:
+    feas = D[D.train_fpr <= B]
+    if len(feas) == 0:
+        sel.append({'B': B, 'selected': None}); continue
+    best = feas.sort_values(['train_worst', 'train_all', 'train_false_alarms'], ascending=[False, False, True]).iloc[0]
+    mtr, mte = union_masks[best.design]; sm_te = score_k(int(best.train_false_alarms), pred_te)
+    sel.append({'B': B, 'selected': best.design, 'n_feasible': int(len(feas)), 'train_fpr': float(best.train_fpr),
+                'test': evaluate(mte, mtr), 'matched': evaluate(sm_te, score_k(int(best.train_false_alarms), pred_tr)),
+                'paired': paired(mte, sm_te)})
+OUT['selection_by_budget'] = sel
+for s_ in sel:
+    if s_['selected'] is None: print(f"B={s_['B']}: no feasible design"); continue
+    print(f"B={s_['B']}: {s_['selected']} train FPR {s_['train_fpr']:.4f} test FPR {s_['test']['test_fpr']:.4f} | worst {s_['test']['worst']:.3f}"
+          f" vs matched {s_['matched']['worst']:.3f} (test FPR {s_['matched']['test_fpr']:.4f}) | d_worst {np.round(s_['paired']['d_worst'], 3)}")
+pairs = {}
+for d in D.design:
+    if d == 'score3': continue
+    k_fa = int(D.loc[D.design == d, 'train_false_alarms'].iloc[0])
+    pairs[d] = paired(union_masks[d][1], score_k(k_fa, pred_te))
+OUT['paired_all_unions'] = pairs
+
+# ---------- 3) achievable coverage versus budget on the held-out period (Figure 6) ----------
 curves = []
 for a in [0.005, 0.01, 0.02, 0.03, 0.05, 0.08, 0.10, 0.15, 0.20]:
-    for name, m in [('chart', chart(a, Xte)), ('score', score(a, pred_te))]:
-        curves.append({'budget_train': a, 'instrument': name, **evaluate(m)})
+    for name, mt, mr in [('chart', chart(a, Xte), chart(a, Xtr)), ('score', score(a, pred_te), score(a, pred_tr))]:
+        e = evaluate(mt, mr); curves.append({'budget_train': a, 'instrument': name, **{k: v for k, v in e.items() if not k.endswith('_cp')}})
 C = pd.DataFrame(curves); C.to_csv(out('coverage_vs_budget_test.csv'), index=False)
 print(C.pivot(index='budget_train', columns='instrument', values='T0').round(3))
 
-# ---------- 5) separation map on the held-out period (Table 6) ----------
-def tv(a, b, bins):
-    if a.ndim == 1:
-        e = np.linspace(min(a.min(), b.min()), max(a.max(), b.max()), bins + 1)
-        p = np.histogram(a, e)[0] / len(a); q = np.histogram(b, e)[0] / len(b)
-    else:
-        es = [np.linspace(min(a[:, k].min(), b[:, k].min()), max(a[:, k].max(), b[:, k].max()), bins + 1) for k in range(a.shape[1])]
-        p = np.histogramdd(a, es)[0] / len(a); q = np.histogramdd(b, es)[0] / len(b)
-    return 0.5 * np.abs(p - q).sum()
-N_te = yte == 0; sep = []
-r0vars = list(rules[0][1].keys())
-inst = {'chart (PARA28)': (Xte['PARA28'].values, 20, 0.01), f'rule_T0 ({",".join(r0vars)})': (Xte[r0vars].values, 10, rules[0][2]),
-        'score': (pred_te, 20, 0.03)}
-obs = {'chart (PARA28)': single['chart1'], f'rule_T0 ({",".join(r0vars)})': single['rule_T0'], 'score': single['score3']}
-for name, (V, b, a) in inst.items():
+# ---------- 4) separation map on the held-out period (Table 6) ----------
+def edges(v_train, bins):              # equal-width bins fixed on the training-period range
+    return np.linspace(v_train.min(), v_train.max(), bins + 1)
+def hist(V, es):
+    if V.ndim == 1:
+        return np.histogram(np.clip(V, es[0], es[-1]), es)[0] / len(V)
+    W = np.column_stack([np.clip(V[:, k], es[k][0], es[k][-1]) for k in range(V.shape[1])])
+    return np.histogramdd(W, es)[0] / len(V)
+def tv(a, b, es): return 0.5 * np.abs(hist(a, es) - hist(b, es)).sum()
+def ksplus(vt, v0):                    # one-sided KS distance, exact on the pooled sample
+    c = np.unique(np.concatenate([vt, v0]))
+    Ft = 1 - np.searchsorted(np.sort(vt), c, side='left') / len(vt); F0 = 1 - np.searchsorted(np.sort(v0), c, side='left') / len(v0)
+    return float(max(0.0, np.max(Ft - F0)))
+r0vars = list(rules[0]['rule'].keys())
+inst = {'chart': (Xtr['PARA28'].values, Xte['PARA28'].values, 'chart1', [10, 20, 40]),
+        'rule_T0': (Xtr[r0vars].values, Xte[r0vars].values, 'rule_T0', [5, 10, 20]),
+        'score': (pred_tr, pred_te, 'score3', [10, 20, 40])}
+sep = []
+for name, (Vtr, Vte, key, bin_list) in inst.items():
+    alpha = single[key]['test_fpr']
     for t in range(3):
-        T = A_te[lab_te == t]; vt = V[T]; v0 = V[N_te]; base = tv(vt, v0, b)
-        bs = [tv(vt[rs.choice(len(T), len(T))], v0, b) for _ in range(300)]
-        sep.append({'instrument': name, 'type': t, 'alpha': a, 'TV': float(base), 'TV_ci_lo': float(np.percentile(bs, 2.5)),
-                    'TV_ci_hi': float(np.percentile(bs, 97.5)), 'bound': float(a + base), 'observed': obs[name][f'T{t}']})
+        T = A_te[lab_te == t]; vt = Vte[T]; v0 = Vte[N_te]; row = {'instrument': name, 'type': t, 'alpha_test': alpha,
+                                                                    'alpha_train': single[key]['train_fpr'], 'observed': single[key][f'T{t}']}
+        for b in bin_list:
+            es = edges(Vtr, b) if Vtr.ndim == 1 else [edges(Vtr[:, k], b) for k in range(Vtr.shape[1])]
+            row[f'TV_{b}'] = float(tv(vt, v0, es))
+        b = bin_list[1]; es = edges(Vtr, b) if Vtr.ndim == 1 else [edges(Vtr[:, k], b) for k in range(Vtr.shape[1])]
+        bs = [tv(vt[rs.choice(len(vt), len(vt))], v0[rs.choice(len(v0), len(v0))], es) for _ in range(300)]
+        row.update({'TV': row[f'TV_{b}'], 'TV_lo': float(np.percentile(bs, 2.5)), 'TV_hi': float(np.percentile(bs, 97.5)),
+                    'alpha_plus_TV': alpha + row[f'TV_{b}']})
+        if Vte.ndim == 1:
+            row['KSplus'] = ksplus(vt, v0); row['alpha_plus_KSplus'] = alpha + row['KSplus']
+        sep.append(row)
 S = pd.DataFrame(sep); S.to_csv(out('separation_map_test.csv'), index=False); print(S.round(3).to_string(index=False))
 json.dump(OUT, open(out('part2.json'), 'w'), indent=1, default=float); print('saved', out('part2.json'))

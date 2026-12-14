@@ -48,10 +48,11 @@ for name, arr in [('SV_tr', SV_tr), ('SV_te', SV_te), ('pred_tr_oof', pred_tr_oo
 print('explanations: train', SV_tr.shape, 'test', SV_te.shape)
 
 # ---------- 2) cluster-count selection on the training period (Table 1) ----------
-def boot_ari(Z, k, B=50):
+BOOT = [rs.choice(len(SV_tr), len(SV_tr)) for _ in range(50)]   # one set of resamples, shared by Tables 1 and 2
+
+def boot_ari(Z, k):
     base = KMeans(k, n_init=20, random_state=RNG).fit_predict(Z); a = []
-    for b in range(B):
-        idx = rs.choice(len(Z), len(Z))
+    for b, idx in enumerate(BOOT):
         a.append(adjusted_rand_score(base, KMeans(k, n_init=10, random_state=b).fit(Z[idx]).predict(Z)))
     return base, float(np.mean(a)), float(np.std(a))
 
@@ -86,21 +87,9 @@ OUT['temporal_transfer'] = {'ARI': float(adjusted_rand_score(lab_te, lab_te_ind)
                             'test_sizes': [int((lab_te == c).sum()) for c in range(3)]}
 np.save(out('lab_tr.npy'), lab_tr); np.save(out('lab_te.npy'), lab_te)
 print('temporal transfer:', OUT['temporal_transfer'])
+lab2 = KMeans(2, n_init=20, random_state=RNG).fit_predict(SV_tr)
+ct = pd.crosstab(lab2, lab_tr); OUT['k2_vs_k3_crosstab'] = ct.values.tolist(); print('k = 2 (rows) versus k = 3 types (columns):\n', ct)
 pd.DataFrame(SV_tr, columns=feat).groupby(lab_tr).mean().to_csv(out('type_profiles_train.csv'))
-
-def pseudoF(Z, lab):
-    k = len(np.unique(lab)); grand = Z.mean(0)
-    ssb = sum((lab == c).sum() * ((Z[lab == c].mean(0) - grand) ** 2).sum() for c in np.unique(lab))
-    ssw = sum(((Z[lab == c] - Z[lab == c].mean(0)) ** 2).sum() for c in np.unique(lab))
-    return (ssb / (k - 1)) / (ssw / (len(Z) - k))
-F0 = pseudoF(SV_tr, lab_tr); Fp = [pseudoF(SV_tr, rs.permutation(lab_tr)) for _ in range(999)]
-OUT['permanova'] = {'pseudoF': float(F0), 'p': float((np.sum(np.array(Fp) >= F0) + 1) / 1000)}
-pair = {}
-for a_, b_ in [(0, 1), (0, 2), (1, 2)]:
-    mk_ = np.isin(lab_tr, [a_, b_]); Z = SV_tr[mk_]; l = lab_tr[mk_]; F0p = pseudoF(Z, l)
-    Fpp = [pseudoF(Z, rs.permutation(l)) for _ in range(999)]
-    pair[f'{a_}v{b_}'] = float((np.sum(np.array(Fpp) >= F0p) + 1) / 1000)
-OUT['permanova_pairwise_p'] = pair; print('PERMANOVA:', OUT['permanova'], pair)
 
 sev = yvtr[A_tr]
 OUT['severity'] = {f'T{c}': {'median': float(np.median(sev[lab_tr == c])), 'q1': float(np.percentile(sev[lab_tr == c], 25)),
@@ -112,7 +101,7 @@ OUT['severity']['p_all'] = float(kruskal(*[sev[lab_tr == c] for c in range(3)]).
 neu = {}
 for eps in [0.002, 0.005, 0.01, 0.02]:
     for name, mask in [('abs', np.abs(SV_tr[:, j28]) < eps), ('nonpos', SV_tr[:, j28] <= eps)]:
-        neu[f'{name}_{eps}'] = {'n': int(mask.sum()), 'frac': float(mask.mean()),
+        neu[f'{name}_{eps}'] = {'n': int(mask.sum()), 'N': int(len(mask)), 'frac': float(mask.mean()),
                                 'purity': float(max(Counter(lab_tr[mask]).values()) / mask.sum()),
                                 'in_T0': float(np.mean(lab_tr[mask] == 0))}
 OUT['neutral_train'] = neu
@@ -123,9 +112,10 @@ lab_s = KMeans(3, n_init=20, random_state=RNG).fit_predict(pred_tr_oof[A_tr].res
 def pur(l, m): return float(max(Counter(l[m]).values()) / m.sum())
 OUT['external_raw_criterion'] = {'p90_PARA28_normal': float(p90), 'n_raw_camouflaged': int(raw_cam.sum()), 'frac': float(raw_cam.mean()),
                                  'purity_SHAP': pur(lab_tr, raw_cam), 'purity_feature': pur(lab_f, raw_cam), 'purity_score': pur(lab_s, raw_cam),
-                                 'share_in_T0': float(np.mean(lab_tr[raw_cam] == 0)), 'T0_frac_raw_cam': float(np.mean(raw_cam[lab_tr == 0]))}
+                                 'share_in_T0': float(np.mean(lab_tr[raw_cam] == 0)), 'T0_frac_raw_cam': float(np.mean(raw_cam[lab_tr == 0])),
+                                 'n_cam_in_T0': int(np.sum(lab_tr[raw_cam] == 0)), 'n_T0': int(np.sum(lab_tr == 0))}
 print('external raw criterion:', OUT['external_raw_criterion'])
-_, aS, sS = boot_ari(SV_tr, 3); _, aF, sF = boot_ari(Xa, 3); _, aC, sC = boot_ari(pred_tr_oof[A_tr].reshape(-1, 1), 3)
+aS, sS = [(r['ARI'], r['ARI_sd']) for r in ksel if r['k'] == 3][0]; _, aF, sF = boot_ari(Xa, 3); _, aC, sC = boot_ari(pred_tr_oof[A_tr].reshape(-1, 1), 3)
 OUT['space_comparison_train'] = {'SHAP': [aS, sS], 'feature': [aF, sF], 'score': [aC, sC]}
 print('spaces (Table 2):', OUT['space_comparison_train'])
 
