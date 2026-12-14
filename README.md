@@ -35,16 +35,18 @@ A full run takes a few minutes on an ordinary laptop.
 
 | Script | What it computes | Paper |
 |---|---|---|
-| `01_explain_and_cluster.py` | Chronological split; detector; cross-fitted Shapley vectors on the training period; cluster-count selection; taxonomy and assignment of the held-out period; PERMANOVA; external raw-camouflage criterion; space comparison; estimator, detector and algorithm checks | Tables 1 to 3; Sections 5.1 to 5.3 |
-| `02_instruments_and_design.py` | Chart, rule search and model-score channel calibrated on the training period; per-type coverage on the held-out period; separation map; budget curves; enumeration of unions with the matched-budget score channel | Tables 5 to 8; Algorithm 2 |
-| `03_uncertainty_and_figures.py` | Severity test; raw-variable profiles; neutral-probe sweep; one-sided separation with intervals; bootstrap intervals; paired matched-budget differences; Figures 2 to 6 | Tables 3 to 7; Figures 2 to 6 |
-| `04_rule_search_sensitivity.py` | Re-derivation of the rules under nine combinations of alarm cap and precision floor, and comparison of every union with the matched-budget score channel | Section 5.7 |
+| `01_explain_and_cluster.py` | Chronological split; detector; cross-fitted Shapley vectors on the training period; cluster-count selection; taxonomy and assignment of the held-out period; k = 2 versus k = 3 cross-tabulation; severity test; external raw-camouflage criterion; space comparison on shared resamples; estimator, detector and algorithm checks | Tables 1 to 3; Sections 5.1 to 5.3 |
+| `02_instruments_and_design.py` | Chart, rule search and model-score channel calibrated on the training period; false-alarm rates on both periods; per-type recall with exact intervals; exhaustive enumeration of all 31 unions with selection at each budget and the matched score channel; separation map with binning sensitivity; coverage versus budget | Tables 5 to 8; Algorithm 2 |
+| `03_uncertainty_and_figures.py` | Raw-variable profiles; neutral-probe sweep on both periods; external criterion on the held-out period; one-sided separation with intervals; Figures 2 to 6 | Tables 3 to 7; Figures 2 to 6 |
+| `04_rule_search_sensitivity.py` | Re-derivation of the rules under nine combinations of alarm cap and precision floor; observed paired differences and bootstrap intervals for every union against the matched score channel | Section 5.7 |
 
 ## Settings
 
 All fixed settings are in `src/common.py` and listed in Table 8 of the paper: control limit 0.38 on `PARA39`, first 70% of records for training, LightGBM regressor (400 trees, learning rate 0.05, 31 leaves, minimum child size 20, row and column subsampling 0.8, L2 penalty 1.0, seed 42).
 
-Missing values (211 cells) are filled with column medians of the whole record, as in the paper. Setting `JCDE_IMPUTE=train` fills them with training-period medians instead and reproduces the imputation check stated in Section 4 of the paper.
+Missing values (211 cells) are filled with column medians of the training period, so that no held-out record influences any fitted quantity. Setting `JCDE_IMPUTE=full` fills them with whole-record medians instead; this variant is kept only for comparison.
+
+Thresholds of the chart and the score channel allow at most floor(a N) training false alarms for a nominal rate a (tied values fall below the threshold). Rule thresholds are stored at full precision in `results/part2.json`, and the alarm masks of the five instruments are saved in `results/instrument_masks.npz`, so every table is computed from the same alarms. Steps 2 and 4 use the same rule-search function (`search_rule` in `src/common.py`).
 
 ## Contact
 
